@@ -229,6 +229,47 @@ def generate_partition_xml(disk_params, partitions, output_xml):
         )
 
 
+def validate_disk_size(disk_params, partitions):
+    if not disk_params.get("size"):
+        return
+    disk_bytes = int(disk_params["size"])
+    sector_size = int(disk_params.get("SECTOR_SIZE_IN_BYTES", "512"))
+    # GPT overhead per physical partition, matching ptool.py's PrimaryGPT/BackupGPT
+    # buffer sizes.  Layout: primary = MBR + header + array; backup = array + header.
+    # Array holds >= 128 entries x 128 B = 16,384 B (UEFI spec); ptool.py hard-codes
+    # two cases: 4096 B/sector -> 4 array sectors (primary=6, backup=5);
+    #             512 B/sector -> 32 array sectors (primary=34, backup=33).
+    if sector_size == 4096:
+        gpt_per_part = (1 + 1 + 4 + 4 + 1) * sector_size
+    else:
+        gpt_per_part = (1 + 1 + 32 + 32 + 1) * sector_size
+    grow_last = disk_params.get("GROW_LAST_PARTITION_TO_FILL_DISK", "false") == "true"
+
+    all_parts = [
+        (p.get("label", "?"), int(float(p.get("size_in_kb", 0) or 0) * 1024))
+        for lun in partitions.values()
+        for p in lun
+    ]
+    parts_to_sum = all_parts[:-1] if (grow_last and all_parts) else all_parts
+    total = sum(sz for _, sz in parts_to_sum) + gpt_per_part * len(partitions)
+
+    if total <= disk_bytes:
+        print("Size validation OK: %d / %d bytes used" % (total, disk_bytes))
+        return
+
+    overflow = total - disk_bytes
+    print("\nERROR: Partition layout overflows disk by %d bytes (%.2f MiB)" % (
+        overflow, overflow / (1024.0 * 1024.0)))
+    print("  Disk: %d bytes  Total needed: %d bytes" % (disk_bytes, total))
+    cumul = gpt_per_part
+    for label, sz in all_parts:
+        cumul += sz
+        flag = " <-- OVERFLOW" if cumul > disk_bytes else ""
+        print("  %-38s %8.0f KB  cumul %.2f MiB%s" % (
+            label, sz / 1024.0, cumul / (1024.0 * 1024.0), flag))
+    sys.exit(1)
+
+
 ###############################################################################
 # main
 disk_entry_err_msg = "contains more than one --disk entries"
@@ -281,6 +322,7 @@ except Exception as e:
 
 disk_params = parse_disk_entry(disk_entry)
 partitions = parse_partition_entries(partition_entries)
+validate_disk_size(disk_params, partitions)
 generate_partition_xml(disk_params, partitions, output_xml)
 
 sys.exit(0)
